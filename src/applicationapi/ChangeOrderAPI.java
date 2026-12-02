@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 
 import model.ChangeOrder;
+import model.ProposalOption;
 
 /*
  * Handles change orders between contractors and clients.
@@ -38,6 +39,33 @@ public interface ChangeOrderAPI {
             String proposedSolution,
             double finalCostImpact,
             int scheduleImpact);
+
+    // Contractor submits a new version containing multiple alternatives.
+    default boolean submitProposalOptions(
+            String changeOrderId,
+            String contractorId,
+            int expectedVersion,
+            List<ProposalOption> options) {
+        throw new UnsupportedOperationException("Proposal options not implemented yet");
+    }
+
+    // Client selects and approves an alternative from the current version.
+    default boolean selectProposalOption(
+            String changeOrderId,
+            String clientId,
+            int proposalVersion,
+            String optionId) {
+        throw new UnsupportedOperationException("Option selection not implemented yet");
+    }
+
+    // Contractor confirms the exact alternative selected by the client.
+    default boolean approveSelectedOption(
+            String changeOrderId,
+            String contractorId,
+            int proposalVersion,
+            String optionId) {
+        throw new UnsupportedOperationException("Option approval not implemented yet");
+    }
 
     // Client suggests another option without ending the change order.
     boolean submitClientCounterproposal(

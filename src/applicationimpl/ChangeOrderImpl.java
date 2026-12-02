@@ -3,6 +3,7 @@ package applicationimpl;
 
 import applicationapi.ChangeOrderAPI;
 import model.ChangeOrder;
+import model.ProposalOption;
 import storageimpl.DatabaseManager;
 
 import java.sql.Connection;
@@ -171,7 +172,8 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
         }
         String sql = """
                 UPDATE change_orders
-                SET proposed_solution = ?,
+                SET selected_option_id = NULL,
+                    proposed_solution = ?,
                     final_cost_impact = ?,
                     estimated_cost_impact = ?,
                     estimated_schedule_impact = ?,
@@ -227,7 +229,8 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
 
         String update = """
                 UPDATE change_orders
-                SET status = 'COUNTERPROPOSAL_PENDING',
+                SET selected_option_id = NULL,
+                    status = 'COUNTERPROPOSAL_PENDING',
                     client_approved = 0,
                     contractor_approved = 0,
                     decline_reason = NULL,
@@ -304,6 +307,9 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
                 WHERE change_order_id = ?
                   AND status = 'PENDING_APPROVAL'
                   AND contractor_approved = 1
+                  AND NOT EXISTS (SELECT 1 FROM change_order_options o
+                      WHERE o.change_order_id = change_orders.change_order_id
+                        AND o.proposal_version = change_orders.proposal_version)
                   AND proposed_solution IS NOT NULL
                   AND final_cost_impact IS NOT NULL
                   AND EXISTS (
@@ -356,6 +362,8 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
         String sql = """
                 UPDATE change_orders
                 SET status = 'DECLINED',
+                    selected_option_id = NULL,
+                    contractor_approved = 0,
                     client_approved = 0,
                     decline_reason = ?
                 WHERE change_order_id = ?
@@ -544,6 +552,7 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
                         result.getInt("proposal_version"));
 
                 loadSimulationFields(result, changeOrder);
+                loadOptions(connection, result, changeOrder);
 
                 return changeOrder;
             }
@@ -634,6 +643,7 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
                             result.getInt("proposal_version"));
 
                     loadSimulationFields(result, changeOrder);
+                loadOptions(connection, result, changeOrder);
 
                     changeOrders.add(changeOrder);
                 }
@@ -648,5 +658,145 @@ public class ChangeOrderImpl implements ChangeOrderAPI {
         return changeOrders;
     }
 
+
+
+    @Override
+    public boolean submitProposalOptions(String id, String contractorId,
+            int expectedVersion, List<ProposalOption> options) {
+        if (options == null || options.size() < 2 || expectedVersion < 1) return false;
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (ProposalOption o : options) {
+            if (o == null || o.optionId() == null || o.optionId().isBlank()
+                    || !ids.add(o.optionId()) || o.title() == null || o.title().isBlank()
+                    || o.description() == null || o.description().isBlank()
+                    || !Double.isFinite(o.materialCostChange())
+                    || !Double.isFinite(o.laborCostChange())
+                    || !Double.isFinite(o.otherCostChange())
+                    || !Double.isFinite(o.getTotalCostImpact())) return false;
+        }
+        String sql = """
+                UPDATE change_orders SET proposal_version = proposal_version + 1,
+                    selected_option_id = NULL, client_approved = 0, contractor_approved = 0,
+                    proposed_solution = NULL, final_cost_impact = NULL,
+                    estimated_cost_impact = 0, estimated_schedule_impact = 0,
+                    labor_cost_change = 0, material_cost_change = 0, equipment_cost_change = 0,
+                    decline_reason = NULL, status = 'PENDING_APPROVAL'
+                WHERE change_order_id = ? AND proposal_version = ?
+                    AND status IN ('PENDING_REVIEW', 'COUNTERPROPOSAL_PENDING', 'PENDING_APPROVAL')
+                    AND EXISTS (SELECT 1 FROM projects p WHERE p.project_id = change_orders.project_id
+                        AND p.contractor_id = ? AND UPPER(p.status) = 'ACTIVE')
+                """;
+        return transaction(c -> {
+            try (PreparedStatement p = c.prepareStatement(sql)) {
+                p.setString(1, id); p.setInt(2, expectedVersion); p.setString(3, contractorId);
+                if (p.executeUpdate() != 1) return false;
+            }
+            try (PreparedStatement p = c.prepareStatement("""
+                    INSERT INTO change_order_options (change_order_id, proposal_version, option_id,
+                        title, description, material_cost_change, labor_cost_change,
+                        other_cost_change, schedule_impact_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """)) {
+                for (ProposalOption o : options) {
+                    p.setString(1, id); p.setInt(2, expectedVersion + 1);
+                    p.setString(3, o.optionId()); p.setString(4, o.title());
+                    p.setString(5, o.description()); p.setDouble(6, o.materialCostChange());
+                    p.setDouble(7, o.laborCostChange()); p.setDouble(8, o.otherCostChange());
+                    p.setInt(9, o.scheduleImpactDays()); p.executeUpdate();
+                }
+            }
+            writeHistory(c, id, "CONTRACTOR", "OPTIONS_SUBMITTED", options.size() + " alternatives");
+            return true;
+        });
+    }
+
+    @Override
+    public boolean selectProposalOption(String id, String clientId, int version, String optionId) {
+        return transaction(c -> {
+            ProposalOption option = readOptions(c, id, version).stream()
+                    .filter(o -> o.optionId().equals(optionId)).findFirst().orElse(null);
+            if (option == null) return false;
+            try (PreparedStatement p = c.prepareStatement("""
+                    UPDATE change_orders SET selected_option_id = ?, proposed_solution = ?,
+                        final_cost_impact = ?, estimated_cost_impact = ?, estimated_schedule_impact = ?,
+                        material_cost_change = ?, labor_cost_change = ?, equipment_cost_change = ?,
+                        client_approved = 1, contractor_approved = 0
+                    WHERE change_order_id = ? AND proposal_version = ? AND status = 'PENDING_APPROVAL'
+                        AND EXISTS (SELECT 1 FROM projects p WHERE p.project_id = change_orders.project_id
+                            AND p.client_id = ? AND UPPER(p.status) = 'ACTIVE')
+                    """)) {
+                p.setString(1, optionId); p.setString(2, option.description());
+                p.setDouble(3, option.getTotalCostImpact()); p.setDouble(4, option.getTotalCostImpact());
+                p.setInt(5, option.scheduleImpactDays()); p.setDouble(6, option.materialCostChange());
+                p.setDouble(7, option.laborCostChange()); p.setDouble(8, option.otherCostChange());
+                p.setString(9, id); p.setInt(10, version); p.setString(11, clientId);
+                if (p.executeUpdate() != 1) return false;
+            }
+            writeHistory(c, id, "CLIENT", "OPTION_SELECTED", optionId);
+            return true;
+        });
+    }
+
+    @Override
+    public boolean approveSelectedOption(String id, String contractorId, int version, String optionId) {
+        return transaction(c -> {
+            try (PreparedStatement p = c.prepareStatement("""
+                    UPDATE change_orders SET contractor_approved = 1, status = 'APPROVED'
+                    WHERE change_order_id = ? AND proposal_version = ? AND selected_option_id = ?
+                        AND client_approved = 1 AND contractor_approved = 0 AND status = 'PENDING_APPROVAL'
+                        AND EXISTS (SELECT 1 FROM projects p WHERE p.project_id = change_orders.project_id
+                            AND p.contractor_id = ? AND UPPER(p.status) = 'ACTIVE')
+                    """)) {
+                p.setString(1, id); p.setInt(2, version); p.setString(3, optionId);
+                p.setString(4, contractorId);
+                if (p.executeUpdate() != 1) return false;
+            }
+            writeHistory(c, id, "CONTRACTOR", "APPROVED", optionId);
+            return true;
+        });
+    }
+
+    private List<ProposalOption> readOptions(Connection c, String id, int version) throws SQLException {
+        List<ProposalOption> options = new ArrayList<>();
+        try (PreparedStatement p = c.prepareStatement("""
+                SELECT * FROM change_order_options WHERE change_order_id = ? AND proposal_version = ?
+                ORDER BY rowid
+                """)) {
+            p.setString(1, id); p.setInt(2, version);
+            try (ResultSet r = p.executeQuery()) {
+                while (r.next()) options.add(new ProposalOption(r.getString("option_id"),
+                        r.getString("title"), r.getString("description"), r.getDouble("material_cost_change"),
+                        r.getDouble("labor_cost_change"), r.getDouble("other_cost_change"),
+                        r.getInt("schedule_impact_days")));
+            }
+        }
+        return options;
+    }
+
+    private void loadOptions(Connection c, ResultSet r, ChangeOrder order) throws SQLException {
+        order.setProposalOptions(readOptions(c, r.getString("change_order_id"), r.getInt("proposal_version")));
+        order.setSelectedOptionId(r.getString("selected_option_id"));
+    }
+
+    @FunctionalInterface
+    private interface DatabaseAction {
+        boolean run(Connection connection) throws SQLException;
+    }
+
+    private boolean transaction(DatabaseAction action) {
+        try (Connection c = DatabaseManager.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                boolean success = action.run(c);
+                if (success) c.commit(); else c.rollback();
+                return success;
+            } catch (SQLException | RuntimeException e) {
+                c.rollback();
+                throw e;
+            }
+        } catch (SQLException e) {
+            System.out.println("Change order transaction failed: " + e.getMessage());
+            return false;
+        }
+    }
 
 }

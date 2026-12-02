@@ -1,6 +1,9 @@
 
 package model;
 
+import java.util.List;
+import java.util.Objects;
+
 public class ChangeOrder {
 
     private String changeOrderId;
@@ -29,6 +32,8 @@ public class ChangeOrder {
     private String sourceArea;
     private String targetArea;
     private String materialPreference;
+    private List<ProposalOption> proposalOptions = List.of();
+    private String selectedOptionId;
 
 
     public ChangeOrder(
@@ -188,5 +193,36 @@ public class ChangeOrder {
 
     public void setProposalVersion(int proposalVersion) {
         this.proposalVersion = proposalVersion;
+    }
+    // Proposal alternatives and client selection.
+    public List<ProposalOption> getProposalOptions() {
+        return proposalOptions;
+    }
+
+    public void setProposalOptions(List<ProposalOption> proposalOptions) {
+        this.proposalOptions = List.copyOf(proposalOptions);
+        this.selectedOptionId = null;
+    }
+
+    public String getSelectedOptionId() {
+        return selectedOptionId;
+    }
+
+    public void setSelectedOptionId(String selectedOptionId) {
+        if (selectedOptionId != null && proposalOptions.stream()
+                .noneMatch(option -> Objects.equals(option.optionId(), selectedOptionId))) {
+            throw new IllegalArgumentException("Invalid proposal option ID");
+        }
+        this.selectedOptionId = selectedOptionId;
+    }
+
+    public ProposalOption getSelectedOption() {
+        if (selectedOptionId == null) {
+            return null;
+        }
+        return proposalOptions.stream()
+                .filter(option -> selectedOptionId.equals(option.optionId()))
+                .findFirst()
+                .orElse(null);
     }
 }
