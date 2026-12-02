@@ -119,7 +119,8 @@ public class DatabaseManager {
                 requested_worker_count INTEGER,
                 source_area TEXT,
                 target_area TEXT,
-                material_preference TEXT
+                material_preference TEXT,
+                selected_option_id TEXT
 	            );
 	            """;
 	    
@@ -323,7 +324,8 @@ statement.execute(workHoursTable);
                 {"requested_worker_count", "INTEGER"},
                 {"source_area", "TEXT"},
                 {"target_area", "TEXT"},
-                {"material_preference", "TEXT"}
+                {"material_preference", "TEXT"},
+                {"selected_option_id", "TEXT"}
         	};
         	for (String[] column : changeOrderColumns) {
         	    boolean columnExists = false;
@@ -344,6 +346,24 @@ statement.execute(workHoursTable);
         	        );
         	    }
         	}
+
+        // Stores alternatives separately for each proposal version.
+        statement.execute("""
+                CREATE TABLE IF NOT EXISTS change_order_options (
+                    change_order_id TEXT NOT NULL,
+                    proposal_version INTEGER NOT NULL,
+                    option_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    material_cost_change REAL NOT NULL DEFAULT 0,
+                    labor_cost_change REAL NOT NULL DEFAULT 0,
+                    other_cost_change REAL NOT NULL DEFAULT 0,
+                    schedule_impact_days INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (change_order_id, proposal_version, option_id),
+                    FOREIGN KEY (change_order_id)
+                        REFERENCES change_orders(change_order_id)
+                );
+                """);
 
         	        // Stores each negotiation action without overwriting earlier responses.
         statement.execute("""

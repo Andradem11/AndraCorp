@@ -9,6 +9,7 @@ import applicationimpl.UserManagementImpl;
 import applicationimpl.WorkforceManagementImpl;
 import io.javalin.Javalin;
 import model.ChangeOrder;
+import model.ProposalOption;
 import storageimpl.DatabaseManager;
 import java.util.HashMap;
 import java.util.ArrayList;
@@ -1640,6 +1641,87 @@ public class AndraCorpServer {
             ctx.json(changeOrderManager.getChangeOrder(id));
         });
 
+        // Contractor submits alternatives for the current proposal version.
+        app.post("/api/change-orders/{id}/options", ctx -> {
+            Map<String, Object> request;
+            List<ProposalOption> options = new ArrayList<>();
+            try {
+                request = ctx.bodyAsClass(Map.class);
+                if (!(request.get("options") instanceof List<?> items) || items.size() < 2) {
+                    throw new IllegalArgumentException();
+                }
+                for (Object item : items) {
+                    if (!(item instanceof Map<?, ?> option)) throw new IllegalArgumentException();
+                    options.add(new ProposalOption(
+                            requiredText(option.get("optionId")),
+                            requiredText(option.get("title")),
+                            requiredText(option.get("description")),
+                            finiteNumber(option.get("materialCostChange")),
+                            finiteNumber(option.get("laborCostChange")),
+                            finiteNumber(option.get("otherCostChange")),
+                            integerNumber(option.get("scheduleImpactDays"))));
+                }
+                requiredText(request.get("contractorId"));
+                if (integerNumber(request.get("expectedVersion")) < 1) throw new IllegalArgumentException();
+            } catch (Exception e) {
+                ctx.status(400).json(Map.of("error", "Valid contractorId, expectedVersion and at least two complete options are required."));
+                return;
+            }
+            String id = ctx.pathParam("id");
+            if (!changeOrderManager.submitProposalOptions(id, (String) request.get("contractorId"),
+                    integerNumber(request.get("expectedVersion")), options)) {
+                ctx.status(409).json(Map.of("error", "Options rejected. Check proposal version, assignment and order status."));
+                return;
+            }
+            ctx.json(changeOrderManager.getChangeOrder(id));
+        });
+
+        // Client approves a specific alternative and proposal version.
+        app.post("/api/change-orders/{id}/select-option", ctx -> {
+            String actorId;
+            String optionId;
+            int version;
+            try {
+                Map<String, Object> request = ctx.bodyAsClass(Map.class);
+                actorId = requiredText(request.get("clientId"));
+                optionId = requiredText(request.get("optionId"));
+                version = integerNumber(request.get("proposalVersion"));
+                if (version < 1) throw new IllegalArgumentException();
+            } catch (Exception e) {
+                ctx.status(400).json(Map.of("error", "Valid clientId, optionId and proposalVersion are required."));
+                return;
+            }
+            String id = ctx.pathParam("id");
+            if (!changeOrderManager.selectProposalOption(id, actorId, version, optionId)) {
+                ctx.status(409).json(Map.of("error", "Option approval rejected. Refresh the order and check the selected option and assignment."));
+                return;
+            }
+            ctx.json(changeOrderManager.getChangeOrder(id));
+        });
+
+        // Contractor approves a specific alternative and proposal version.
+        app.post("/api/change-orders/{id}/approve-option", ctx -> {
+            String actorId;
+            String optionId;
+            int version;
+            try {
+                Map<String, Object> request = ctx.bodyAsClass(Map.class);
+                actorId = requiredText(request.get("contractorId"));
+                optionId = requiredText(request.get("optionId"));
+                version = integerNumber(request.get("proposalVersion"));
+                if (version < 1) throw new IllegalArgumentException();
+            } catch (Exception e) {
+                ctx.status(400).json(Map.of("error", "Valid contractorId, optionId and proposalVersion are required."));
+                return;
+            }
+            String id = ctx.pathParam("id");
+            if (!changeOrderManager.approveSelectedOption(id, actorId, version, optionId)) {
+                ctx.status(409).json(Map.of("error", "Option approval rejected. Refresh the order and check the selected option and assignment."));
+                return;
+            }
+            ctx.json(changeOrderManager.getChangeOrder(id));
+        });
+
         // Client approves the contractor-confirmed proposal.
         app.post("/api/change-orders/{id}/approve", ctx -> {
             Map<String, Object> request;
@@ -1756,5 +1838,24 @@ public class AndraCorpServer {
 
         // Starts the backend on port 7070.
         app.start(7070);
+    }
+    private static String requiredText(Object value) {
+        if (!(value instanceof String text) || text.isBlank()) throw new IllegalArgumentException();
+        return text;
+    }
+
+    private static double finiteNumber(Object value) {
+        if (!(value instanceof Number number) || !Double.isFinite(number.doubleValue())) {
+            throw new IllegalArgumentException();
+        }
+        return number.doubleValue();
+    }
+
+    private static int integerNumber(Object value) {
+        double number = finiteNumber(value);
+        if (number < Integer.MIN_VALUE || number > Integer.MAX_VALUE || number != Math.rint(number)) {
+            throw new IllegalArgumentException();
+        }
+        return (int) number;
     }
 }

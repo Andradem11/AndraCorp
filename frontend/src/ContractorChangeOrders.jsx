@@ -6,6 +6,12 @@ const money = (amount) => Number(amount || 0).toLocaleString("en-US", {
   style: "currency", currency: "USD"
 });
 
+const makeOption = (title = "", description = "", labor = 0) => ({
+  optionId: crypto.randomUUID(), title, description, materialCostChange: 0,
+  laborCostChange: labor, otherCostChange: 0, scheduleImpactDays: 0
+});
+const total = (o) => Number(o.materialCostChange) + Number(o.laborCostChange) + Number(o.otherCostChange);
+
 export default function ContractorChangeOrders({ projects, contractorId }) {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -16,6 +22,7 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
   const [history, setHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [newOrder, setNewOrder] = useState({ projectId: "", description: "" });
+  const [options, setOptions] = useState([]);
   const [proposalId, setProposalId] = useState("");
   const [tradeRates, setTradeRates] = useState([]);
   const [workforceEstimate, setWorkforceEstimate] = useState({ trade: "", workerCount: "", hoursPerWorker: "" });
@@ -78,11 +85,11 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
         description: newOrder.description.trim()
       }));
       setNewOrder({ projectId: "", description: "" });
-      setProposalId(order.changeOrderId);
+      startProposal(order);
     setEstimateResult(null);
     setWorkforceEstimate({ trade: "", workerCount: String(order.requestedWorkerCount || ""), hoursPerWorker: "" });
       setProposal({ proposedSolution: "", finalCostImpact: "", scheduleImpact: "0" });
-      setMessage("Order created. Enter the final price and submit the proposal below.");
+      setMessage("Order created. Prepare alternatives below.");
       await loadOrders();
     } catch (err) {
       setError(err.message);
@@ -103,6 +110,8 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
         hoursPerWorker: Number(workforceEstimate.hoursPerWorker)
       }));
       setEstimateResult(result);
+      setOptions([makeOption("Add workers", `Add ${result.workerCount} ${workforceEstimate.trade} workers for ${result.hoursPerWorker} hours each. Confirm schedule impact below.`, result.estimatedLaborCost),
+        makeOption("Keep original workforce", "No change to existing workforce or schedule.")]);
       setProposal((current) => ({ ...current, finalCostImpact: String(result.estimatedLaborCost) }));
     } catch (err) {
       setError(err.message);
@@ -124,6 +133,14 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
         productiveHoursPerWorkerDay: reallocation.productiveHoursPerWorkerDay === "" ? null : Number(reallocation.productiveHoursPerWorkerDay)
       }));
       setComparison(result);
+      const scenario = result.scheduleScenario;
+      const days = v => v == null ? "Unavailable" : `${Number(v).toFixed(2)} workdays`;
+      const schedule = (source, target) => scenario ? ` ${result.sourceArea}: ${days(source)}; ${result.targetArea}: ${days(target)}. ${scenario.assumptions || ""}` : " Schedule estimate not calculated.";
+      setOptions([
+        makeOption("Reallocate existing crew", `Move ${reallocation.workerIds.length} workers from ${result.sourceArea} to ${result.targetArea}. Worker IDs: ${reallocation.workerIds.join(", ")}.` + schedule(scenario?.moveSourceDays, scenario?.moveTargetDays), result.reallocationAdditionalLaborCost),
+        makeOption("Add extra crew", `Hire ${reallocation.workerIds.length} ${reallocation.hireTrade} workers for ${reallocation.hoursPerWorker} hours each.` + schedule(scenario?.hireSourceDays, scenario?.hireTargetDays), result.hiringAdditionalLaborCost),
+        makeOption("Keep original workforce", "Keep current assignments." + schedule(scenario?.baselineSourceDays, scenario?.baselineTargetDays))
+      ]);
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }
@@ -135,19 +152,25 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
 
   async function submitProposal(event) {
     event.preventDefault();
-    if (!proposalId || !proposal.proposedSolution.trim() || proposal.finalCostImpact === "") return;
+    const order = orders.find(o => o.changeOrderId === proposalId);
+    if (!order || options.length < 2) return;
+    if (options.some(o => !o.title.trim() || !o.description.trim() ||
+      [o.materialCostChange, o.laborCostChange, o.otherCostChange, o.scheduleImpactDays].some(v => v === "" || !Number.isFinite(Number(v))) || !Number.isInteger(Number(o.scheduleImpactDays)))) {
+      setError("Complete every alternative with valid costs and whole schedule days.");
+      return;
+    }
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      await request(`${API}/change-orders/${encodeURIComponent(proposalId)}/proposal`, jsonPost({
-        contractorId,
-        proposedSolution: proposal.proposedSolution.trim(),
-        finalCostImpact: Number(proposal.finalCostImpact),
-        scheduleImpact: Number(proposal.scheduleImpact)
+      await request(`${API}/change-orders/${encodeURIComponent(proposalId)}/options`, jsonPost({
+        contractorId, expectedVersion: order.proposalVersion,
+        options: options.map(o => ({ optionId: o.optionId, title: o.title.trim(), description: o.description.trim(),
+          materialCostChange: Number(o.materialCostChange), laborCostChange: Number(o.laborCostChange),
+          otherCostChange: Number(o.otherCostChange), scheduleImpactDays: Number(o.scheduleImpactDays) }))
       }));
       setProposalId("");
-      setMessage("Final proposal submitted. Waiting for the client's decision.");
+      setMessage("Options sent. Waiting for the client to select and sign.");
       await loadOrders();
     } catch (err) {
       setError(err.message);
@@ -205,8 +228,28 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
     );
   }
 
+  async function approveOption(order) {
+    setBusy(true);
+    setError("");
+    try {
+      await request(`${API}/change-orders/${encodeURIComponent(order.changeOrderId)}/approve-option`, jsonPost({
+        contractorId, proposalVersion: order.proposalVersion, optionId: order.selectedOptionId
+      }));
+      setMessage("Selected option approved by both parties. Execution is not automatic yet.");
+      await loadOrders();
+    } catch (err) { setError(err.message); }
+    finally { setBusy(false); }
+  }
+
   function startProposal(order) {
     setProposalId(order.changeOrderId);
+    setComparison(null);
+    setReallocation({ workerIds: [], hoursPerWorker: "", hireTrade: "",
+      sourceRemainingWorkerHours: "", targetRemainingWorkerHours: "", productiveHoursPerWorkerDay: "8" });
+    setOptions(order.proposalOptions?.length ? order.proposalOptions.map(o => ({ ...o })) : [
+      makeOption(order.workforceAction === "ADD_WORKERS" ? "Add workers" : "Proposed alternative"),
+      makeOption("Keep original plan", "Retain the original scope and workforce; confirm any delivery delay.")
+    ]);
     setEstimateResult(null);
     setWorkforceEstimate({ trade: "", workerCount: String(order.requestedWorkerCount || ""), hoursPerWorker: "" });
     setProposal({
@@ -338,21 +381,27 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
                       </div>;
                     })()}
                     <p>{comparison.scheduleImpact}</p>
-                    <p>No actual workers or expenses changed. Describe your chosen option in the proposal below.</p>
+                    <p>No actual workers or expenses changed. Review and confirm the generated alternatives below.</p>
                   </div>}
                 </div>
               )}
-              <label htmlFor="co-solution">Proposed solution</label>
-              <textarea id="co-solution" rows={3} required value={proposal.proposedSolution}
-                onChange={(e) => setProposal({ ...proposal, proposedSolution: e.target.value })} />
-              <label htmlFor="co-price">Final cost change ($)</label>
-              <input id="co-price" type="number" step="0.01" required value={proposal.finalCostImpact}
-                onChange={(e) => setProposal({ ...proposal, finalCostImpact: e.target.value })} />
-              <label htmlFor="co-days">Schedule change (days)</label>
-              <input id="co-days" type="number" step="1" required value={proposal.scheduleImpact}
-                onChange={(e) => setProposal({ ...proposal, scheduleImpact: e.target.value })} />
+              <h3>Proposal alternatives</h3>
+              {options.map((option, index) => {
+                const update = (field, value) => setOptions(current => current.map((o, i) => i === index ? { ...o, [field]: value } : o));
+                return <div className="co-panel" key={option.optionId}>
+                  <h4>Option {index + 1}</h4>
+                  <label>Title<input required value={option.title} onChange={e => update("title", e.target.value)} /></label>
+                  <label>Scope, material selection, delivery lead time and work requirements<textarea required rows={4} value={option.description} onChange={e => update("description", e.target.value)} /></label>
+                  {[["materialCostChange", "Material cost difference ($)"], ["laborCostChange", "Labor cost difference ($)"], ["otherCostChange", "Other cost difference ($)"], ["scheduleImpactDays", "Project schedule change (days)"]].map(([field, label]) => (
+                    <label key={field}>{label}<input required type="number" step={field === "scheduleImpactDays" ? "1" : "0.01"} value={option[field]} onChange={e => update(field, e.target.value)} /></label>
+                  ))}
+                  <p><strong>Total budget adjustment: {money(total(option))}</strong></p>
+                  <button type="button" className="co-secondary" disabled={options.length <= 2 || busy} onClick={() => setOptions(current => current.filter(o => o.optionId !== option.optionId))}>Remove option</button>
+                </div>;
+              })}
+              <button type="button" className="co-secondary" disabled={busy} onClick={() => setOptions(current => [...current, makeOption()])}>Add alternative</button>
               <div className="co-actions">
-                <button type="submit" disabled={busy}>Send to Client</button>
+                <button type="submit" disabled={busy}>Send Options to Client</button>
                 <button type="button" className="co-secondary" onClick={() => setProposalId("")}>Cancel</button>
               </div>
             </form>
@@ -396,6 +445,12 @@ export default function ContractorChangeOrders({ projects, contractorId }) {
             {order.proposedSolution && <p>Proposal: {order.proposedSolution}</p>}
             <p>Final cost change: {money(order.finalCostImpact ?? order.estimatedCostImpact)}</p>
             <p>Schedule change: {order.estimatedScheduleImpact || 0} days</p>
+            {order.proposalOptions?.map(o => <div key={o.optionId} className="co-panel">
+              <strong>{o.title}{order.selectedOptionId === o.optionId ? " — Client selected" : ""}</strong>
+              <p>{o.description}</p><p>{money(total(o))}; {o.scheduleImpactDays} days</p>
+            </div>)}
+            {order.status === "PENDING_APPROVAL" && order.clientApproved && !order.contractorApproved && order.selectedOptionId &&
+              <button type="button" disabled={busy} onClick={() => approveOption(order)}>Approve Selected Option</button>}
             {order.declineReason && <p>Client's reason: {order.declineReason}</p>}
             {historyPanel(order.changeOrderId)}
           </article>

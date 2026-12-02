@@ -199,6 +199,29 @@ export default function ClientChangeOrders({ clientId, projects }) {
     }
   }
 
+  async function selectOption(order, option) {
+    if (!clientId || busy) return;
+    if (!window.confirm(`Approve ${option.title} for ${money(option.totalCostImpact)}? The contractor must also confirm this selection.`)) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await request(`${API}/change-orders/${encodeURIComponent(order.changeOrderId)}/select-option`, post({
+        clientId,
+        optionId: option.optionId,
+        proposalVersion: order.proposalVersion
+      }));
+      setCounterId("");
+      setDecliningId("");
+      setMessage("Option signed. Waiting for contractor confirmation.");
+      await loadOrders();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function showHistory(orderId) {
     if (historyId === orderId) {
       setHistoryId("");
@@ -332,7 +355,7 @@ export default function ClientChangeOrders({ clientId, projects }) {
                 <h3>{projectName(order.projectId)}</h3>
                 <small>Requested by {order.requestedBy === "CLIENT" ? "Client" : "Contractor"}</small>
               </div>
-              <span className="cco-status">{statusLabel(order.status)}</span>
+              <span className="cco-status">{order.status === "PENDING_APPROVAL" && order.selectedOptionId && order.clientApproved ? "Waiting for Contractor Confirmation" : statusLabel(order.status)}</span>
             </div>
             <p>{order.description}</p>
             {order.requestedBy === "CLIENT" && order.simulatedCostImpact != null &&
@@ -345,23 +368,47 @@ export default function ClientChangeOrders({ clientId, projects }) {
                order.equipmentCostChange === 0) && (
                 <p><strong>System estimate:</strong> Pending pricing data / contractor review</p>
               )}
-            {order.proposedSolution && <p><strong>Contractor proposal:</strong> {order.proposedSolution}</p>}
-            {order.status !== "PENDING_REVIEW" && order.proposedSolution && (
+            {!order.proposalOptions?.length && order.proposedSolution && <p><strong>Contractor proposal:</strong> {order.proposedSolution}</p>}
+            {!order.proposalOptions?.length && order.status !== "PENDING_REVIEW" && order.proposedSolution && (
               <>
                 <p><strong>Contractor-confirmed cost change:</strong> {money(order.finalCostImpact)}</p>
                 <p><strong>Schedule impact:</strong> {order.estimatedScheduleImpact || 0} days</p>
               </>
+            )}
+            {order.proposalOptions?.length > 0 && (
+              <div className="cco-decline">
+                <h4>Proposal Alternatives — Version {order.proposalVersion}</h4>
+                {order.proposalOptions.map((option) => (
+                  <div className="cco-order" key={option.optionId}>
+                    <h4>{option.title}{order.selectedOptionId === option.optionId ? " — Selected" : ""}</h4>
+                    <p style={{ whiteSpace: "pre-wrap" }}>{option.description}</p>
+                    <p>Material adjustment: {money(option.materialCostChange)}</p>
+                    <p>Labor adjustment: {money(option.laborCostChange)}</p>
+                    <p>Other adjustment: {money(option.otherCostChange)}</p>
+                    <p><strong>Total budget adjustment:</strong> {money(option.totalCostImpact)}{option.totalCostImpact < 0 ? " (credit)" : ""}</p>
+                    <p><strong>Schedule impact:</strong> {option.scheduleImpactDays === 0 ? "No change" : `${Math.abs(option.scheduleImpactDays)} days ${option.scheduleImpactDays < 0 ? "faster" : "delayed"}`}</p>
+                    {order.status === "PENDING_APPROVAL" && !order.clientApproved && (
+                      <button type="button" disabled={busy || !clientId}
+                        onClick={() => selectOption(order, option)}>Select &amp; Sign</button>
+                    )}
+                  </div>
+                ))}
+                {order.status === "PENDING_APPROVAL" && order.clientApproved && (
+                  <p>Selection signed. Waiting for contractor confirmation before execution.</p>
+                )}
+                {order.status === "APPROVED" && <p>Both parties have approved the selected alternative.</p>}
+              </div>
             )}
             {order.status === "DECLINED" && order.declineReason && (
               <p><strong>Decline reason:</strong> {order.declineReason}</p>
             )}
             {order.status === "PENDING_APPROVAL" && (
               <div className="cco-actions">
-                <button type="button" disabled={busy} onClick={() => decide(order.changeOrderId, "approve")}>Approve</button>
-                <button type="button" className="cco-secondary" disabled={busy}
+                {!order.proposalOptions?.length && <button type="button" disabled={busy} onClick={() => decide(order.changeOrderId, "approve")}>Approve</button>}
+                {!order.proposalOptions?.length && <button type="button" className="cco-secondary" disabled={busy}
                   onClick={() => { setDecliningId(order.changeOrderId); setReason(""); }}>
                   Decline
-                </button>
+                </button>}
                 <button type="button" className="cco-secondary" disabled={busy}
                   onClick={() => { setCounterId(order.changeOrderId); setSuggestion(""); setDecliningId(""); }}>
                   Suggest Another Option
